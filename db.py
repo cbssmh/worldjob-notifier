@@ -1,4 +1,7 @@
 import sqlite3
+from contextlib import closing
+from urllib.parse import parse_qs, urlparse
+
 from config import DB_PATH
 
 
@@ -7,54 +10,41 @@ def get_connection():
 
 
 def init_db():
-    conn = get_connection()
-    cur = conn.cursor()
-
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS site_state (
-        site_name TEXT PRIMARY KEY,
-        last_number INTEGER,
-        last_title TEXT,
-        last_link TEXT
-    )
-    """)
-
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn, conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS seen_posts (
+            site_name TEXT NOT NULL,
+            post_id TEXT NOT NULL,
+            PRIMARY KEY (site_name, post_id)
+        )
+        """)
 
 
-def get_last_post(site_name: str):
-    conn = get_connection()
-    cur = conn.cursor()
-
-    cur.execute(
-        "SELECT last_number, last_title, last_link FROM site_state WHERE site_name = ?",
-        (site_name,)
-    )
-    row = cur.fetchone()
-    conn.close()
-
-    if row:
-        return {
-            "number": row[0],
-            "title": row[1],
-            "link": row[2]
-        }
-    return None
+def get_seen_ids(site_name: str) -> set:
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            "SELECT post_id FROM seen_posts WHERE site_name = ?", (site_name,)
+        ).fetchall()
+    return {row[0] for row in rows}
 
 
-def save_last_post(site_name: str, number: int, title: str, link: str):
-    conn = get_connection()
-    cur = conn.cursor()
+def mark_seen(site_name: str, post_ids: list):
+    with closing(get_connection()) as conn, conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO seen_posts (site_name, post_id) VALUES (?, ?)",
+            [(site_name, post_id) for post_id in post_ids],
+        )
 
-    cur.execute("""
-    INSERT INTO site_state (site_name, last_number, last_title, last_link)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(site_name) DO UPDATE SET
-        last_number = excluded.last_number,
-        last_title = excluded.last_title,
-        last_link = excluded.last_link
-    """, (site_name, number, title, link))
 
-    conn.commit()
-    conn.close()
+def get_legacy_post_id(site_name: str):
+    """이전 버전(site_state 테이블)이 마지막으로 처리한 글 ID. 없으면 None."""
+    with closing(get_connection()) as conn:
+        try:
+            row = conn.execute(
+                "SELECT last_link FROM site_state WHERE site_name = ?", (site_name,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    if not row or not row[0]:
+        return None
+    return parse_qs(urlparse(row[0]).query).get("bbscttNo", [None])[0]

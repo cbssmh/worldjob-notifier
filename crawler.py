@@ -1,7 +1,8 @@
 import re
+from urllib.parse import parse_qs, urljoin, urlparse
+
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 
 
 HEADERS = {
@@ -12,45 +13,56 @@ HEADERS = {
     )
 }
 
+# 일반 행: "214 제목 2026-12-11" / 상시공지 행: "[상시공지] 제목"
+NUMBERED_ROW = re.compile(r"^\d+\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$")
+TITLE_SUFFIX = re.compile(r"(\s*(NEW|\*?파일 첨부\*?))+$")
 
-def fetch_latest_post(site: dict):
+
+def fetch_posts(site: dict, page: int = 1) -> list:
+    """한 페이지의 글을 화면 순서(일반 글 최신순, 상시공지만 있는 글은 뒤)로 반환한다."""
     url = site["url"]
     link_pattern = site.get("link_pattern")
 
     if not link_pattern:
         raise ValueError("site link_pattern is required")
 
+    if page > 1:
+        url = f"{url}&pageIndex={page}"
+
     response = requests.get(url, headers=HEADERS, timeout=15)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
+    numbered, others = {}, {}
 
-    # 상세 페이지로 가는 링크만 후보로 수집
-    links = soup.find_all("a", href=True)
-
-    for a in links:
+    for a in soup.find_all("a", href=True):
         href = a.get("href", "").strip()
-        text = a.get_text(" ", strip=True)
+        text = " ".join(a.get_text(" ", strip=True).split())
 
-        if not href or not text:
+        if not text or link_pattern not in href:
             continue
 
-        # 공지 상세 링크만 통과
-        if link_pattern not in href:
+        link = urljoin(url, href)
+        query = parse_qs(urlparse(link).query)
+        post_id = query.get("bbscttNo", [""])[0]
+        if not post_id:
             continue
 
-        # 링크 텍스트가 "1146 제목 2026-02-25" 같은 일반 공지 형식인지 검사
-        m = re.match(r"^(\d+)\s+(.+?)\s+(\d{4}-\d{2}-\d{2})$", text)
-        if not m:
-            continue
+        menu_id = query.get("menuId", [""])[0]
+        match = NUMBERED_ROW.match(text)
+        title, date = match.groups() if match else (text, "")
 
-        number, title, date = m.groups()
-
-        return {
-            "number": int(number),
-            "title": title.strip(),
+        post = {
+            "id": post_id,
+            "title": TITLE_SUFFIX.sub("", title).strip(),
             "date": date,
-            "link": urljoin(url, href)
+            "link": f"{link.split('?')[0]}?menuId={menu_id}&bbscttNo={post_id}",
         }
+        (numbered if match else others).setdefault(post_id, post)
 
-    raise ValueError("일반 공지를 찾지 못했습니다.")
+    # 일반 글이 하나도 없으면 화면 구조가 바뀐 것으로 보고 실패시킨다.
+    if not numbered:
+        raise ValueError("일반 공지를 찾지 못했습니다.")
+
+    extra = [post for post_id, post in others.items() if post_id not in numbered]
+    return list(numbered.values()) + extra

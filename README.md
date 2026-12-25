@@ -1,130 +1,60 @@
-# WorldJob Notification Automation Service
+# WorldJob Notifier
 
-A single-process Python notification automation service that polls configured WorldJob notice sources, stores a SQLite checkpoint, and sends new notices to a Discord webhook.
+선착순으로 마감되는 한정 인원 프로그램(멘토링 등)을 놓치지 않도록, 월드잡 공지사항의 새 글을 Discord로 알려 주는 단일 프로세스 Python 서비스입니다.
 
-## What it does
-
-- Scheduler: checks every configured site on an interval.
-- API: provides small inspection and manual-trigger endpoints; manual checking currently targets the first configured site.
-- State: stores the last processed notice per site in SQLite.
-- Delivery: sends Discord messages only for newly detected notices.
-
-## Data flow
+## 동작
 
 ```text
-Scheduler or API
-  → Fetch
-  → Parse latest notice
-  → Read checkpoint
-  → First-run baseline or compare
-  → Notify
-  → Save checkpoint after success
+10분마다 → 게시판 1쪽 읽기 → 처음 보는 글 ID 고르기 → Discord 전송 → '본 글'로 저장 → 성공 신호
 ```
 
-Both entry points use the same `workflow.process_site()` function.
+- 글은 순번이 아니라 고유 ID(`bbscttNo`)로 구분합니다. 글이 삭제돼도 옛 글을 다시 알리지 않습니다.
+- 여러 글이 한꺼번에 올라오면 오래된 것부터 모두 보냅니다.
+- 전송에 성공한 글만 저장하므로, 실패한 글은 다음 점검에서 다시 보냅니다.
+- 처음 실행할 때는 알림 없이 1·2쪽 글을 저장합니다. 이전 버전의 DB가 있으면 마지막 글 이후의 새 글은 보냅니다.
 
-## State and delivery rules
+## 고장 감지
 
-- **First run:** if a checkpoint does not exist, the current latest notice is saved as a baseline and no Discord message is sent.
-- **Unchanged notice:** no message is sent and the checkpoint is not changed.
-- **New notice:** Discord is called first; the checkpoint is updated only after successful delivery.
-- **Delivery failure:** the checkpoint remains unchanged, so a later run can attempt delivery again.
+모든 사이트 점검에 성공했을 때만 [Healthchecks.io](https://healthchecks.io)에 신호를 보냅니다. 서버가 멈추거나 점검이 계속 실패하면 신호가 끊기고 Healthchecks.io가 알려 줍니다.
 
-Checkpoint updates use SQLite upsert operations. This provides checkpoint-based duplicate suppression; it does not provide exactly-once Discord delivery.
+- 권장 설정: Period 10분, Grace 30분
+- `HEALTHCHECK_URL`을 비우면 감시하지 않습니다. 감시 전송 실패는 알림에 영향을 주지 않습니다.
+- 웹훅 주소와 감시 주소는 오류 메시지에 남기지 않습니다.
 
-## Run
+## 실행
 
-Create and activate a virtual environment, then install all runtime and test dependencies:
+Python 3.9 이상.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+cp .env.example .env   # 값 채우기
+python -u app.py
 ```
 
-Create `.env` from `.env.example` and set a real webhook URL:
-
-```env
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your-webhook-id/your-webhook-token
-CHECK_INTERVAL_MINUTES=10
-```
-
-Configure sites in `sites.json`. Each source requires `name`, `url`, and `link_pattern`; the crawler uses `link_pattern` to select notice-detail links.
-
-Start the scheduled worker:
+## 테스트
 
 ```bash
-python app.py
-```
-
-The worker initializes SQLite, performs an immediate check, then checks all configured sites at the configured interval.
-
-Start the API:
-
-```bash
-uvicorn api:app --reload
-```
-
-The API initializes SQLite on startup. `/run-check` manually processes the first configured site using the same workflow as the Scheduler.
-
-## API
-
-| Endpoint | Behavior |
-| --- | --- |
-| `GET /health` | Process liveness endpoint; it does not check dependencies or recent job success. |
-| `GET /status` | Returns static API service metadata, not Scheduler health. |
-| `GET /sites` | Lists configured site names. |
-| `GET /last-notice` | Returns the stored checkpoint for the first configured site. |
-| `POST /run-check` | Manually processes the first configured site. Workflow failures return HTTP 502. |
-
-`POST /run-check` returns a compact workflow result such as:
-
-```json
-{
-  "status": "notified",
-  "site": "WorldJob Notice",
-  "latest_number": 1147,
-  "notification_sent": true
-}
-```
-
-## Test
-
-Run the same command used by CI:
-
-```bash
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
+python smoke_test.py   # 실제 게시판에 접속하는 수동 확인
 ```
 
-The test suite uses mocks and temporary SQLite databases; it does not call WorldJob or Discord. It covers workflow state transitions, checkpoint persistence, parser behavior, Scheduler site-failure isolation, and API startup/error behavior.
+## 한계
 
-## Manual smoke test
+- 1쪽(일반 글 10개)만 확인합니다. 서버가 오래 멈춘 사이 10개를 넘게 올라오면 놓칠 수 있습니다.
+- 게시판 화면 구조가 바뀌면 점검이 실패하며, 코드를 고쳐야 합니다.
+- 전송 직후 저장에 실패하면 같은 글이 한 번 더 올 수 있습니다.
 
-```bash
-python smoke_test.py
-```
-
-This is a manual network check against the first configured site. It is intentionally separate from pytest and requires external network access.
-
-## Known limitations
-
-- The API manually processes only the first configured site; the Scheduler processes all configured sites.
-- The design is intended for one process. Running the Scheduler and API as separate processes has no shared duplicate-execution coordination.
-- The checkpoint stores only the latest item, so notices published between polling intervals can be skipped.
-- Retry and backoff are not implemented.
-- Discord delivery is not exactly-once: a successful send followed by a checkpoint write failure can cause a later duplicate notification.
-- The repository contains no Docker, systemd, Oracle Cloud, or other deployment-operation implementation evidence.
-
-## Project structure
+## 파일
 
 ```text
-app.py          Scheduled-worker entry point
-api.py          FastAPI inspection and manual-trigger endpoints
-workflow.py     Shared site-processing state transition
-crawler.py      HTTP fetch and HTML parsing
-db.py           SQLite checkpoint store
-notifier.py     Discord webhook adapter
-scheduler.py    APScheduler orchestration
-tests/          Network-free automated tests
-smoke_test.py   Manual network smoke check
+app.py        시작점
+scheduler.py  주기 실행, 사이트별 실패 격리
+workflow.py   새 글 판단과 전송 순서
+crawler.py    게시판 읽기
+db.py         '본 글' 저장(SQLite)
+notifier.py   Discord 전송
+health.py     성공 신호
 ```
